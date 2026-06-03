@@ -1,0 +1,327 @@
+$ErrorActionPreference = "Stop"
+
+$ScriptVersion = "0.1.0"
+$SupportBaseUrl = "https://support.ciru.ai"
+$SupportRoot = Join-Path $env:ProgramData "CiruSupport"
+$LogPath = Join-Path $SupportRoot "support.log"
+$CleanupPath = Join-Path $SupportRoot "cleanup.ps1"
+$SupportUser = "CiruSupport"
+$ClientTag = "tag:ciru-client"
+$CiruSshPublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILTnOfXtBh1bZ+hTsPZYmMo3UpyhE2Q+YIk0bES/dUkH crown-desktop"
+
+function Write-Step {
+  param([Parameter(Mandatory = $true)][string]$Message)
+  Write-Host "[Ciru] $Message"
+}
+
+function Test-Administrator {
+  $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+  $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+  return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function New-SupportPassword {
+  $bytes = [byte[]]::new(24)
+  [Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+  return ([Convert]::ToBase64String($bytes) + "aA1!")
+}
+
+function Get-TailscalePath {
+  $candidates = @(
+    (Join-Path $env:ProgramFiles "Tailscale\tailscale.exe"),
+    (Join-Path ${env:ProgramFiles(x86)} "Tailscale\tailscale.exe")
+  )
+
+  foreach ($candidate in $candidates) {
+    if ($candidate -and (Test-Path -LiteralPath $candidate)) {
+      return $candidate
+    }
+  }
+
+  $command = Get-Command "tailscale.exe" -ErrorAction SilentlyContinue
+  if ($command) {
+    return $command.Source
+  }
+
+  return $null
+}
+
+function Install-TailscaleIfMissing {
+  $tailscale = Get-TailscalePath
+  if ($tailscale) {
+    return $tailscale
+  }
+
+  Write-Step "Installing Tailscale."
+  $winget = Get-Command "winget.exe" -ErrorAction SilentlyContinue
+  if (-not $winget) {
+    throw "winget is not available. Please install Tailscale from https://tailscale.com/download/windows and run this command again."
+  }
+
+  & $winget.Source install --id Tailscale.Tailscale -e --accept-package-agreements --accept-source-agreements
+  Start-Sleep -Seconds 5
+
+  $tailscale = Get-TailscalePath
+  if (-not $tailscale) {
+    throw "Tailscale install did not complete. Please install Tailscale from https://tailscale.com/download/windows and run this command again."
+  }
+
+  return $tailscale
+}
+
+function Get-CiruAuthKey {
+  Write-Step "Requesting secure support access."
+  $body = @{
+    computerName = $env:COMPUTERNAME
+    windowsUser = $env:USERNAME
+    scriptVersion = $ScriptVersion
+  } | ConvertTo-Json -Compress
+
+  try {
+    $response = Invoke-RestMethod -Uri "$SupportBaseUrl/api/auth-key" -Method Post -Body $body -ContentType "application/json"
+  } catch {
+    throw "Unable to get Ciru support access. Please contact Ciru and ask for a support invite link. Details: $($_.Exception.Message)"
+  }
+
+  if (-not $response.authKey) {
+    throw "Ciru support access is not configured yet. Please contact Ciru and ask for a support invite link."
+  }
+
+  if ($response.tag) {
+    $script:ClientTag = [string]$response.tag
+  }
+
+  return [string]$response.authKey
+}
+
+function Connect-Tailscale {
+  param(
+    [Parameter(Mandatory = $true)][string]$TailscalePath,
+    [Parameter(Mandatory = $true)][string]$AuthKey
+  )
+
+  Write-Step "Connecting this computer to Ciru support."
+  Start-Service -Name "Tailscale" -ErrorAction SilentlyContinue
+  $hostname = ("ciru-support-" + $env:COMPUTERNAME.ToLowerInvariant()) -replace "[^a-z0-9-]", "-"
+
+  & $TailscalePath up `
+    --auth-key $AuthKey `
+    --hostname $hostname `
+    --advertise-tags $ClientTag `
+    --accept-routes=false `
+    --accept-dns=false
+}
+
+function Install-OpenSshServer {
+  Write-Step "Configuring Windows OpenSSH Server."
+  $capabilityName = "OpenSSH.Server~~~~0.0.1.0"
+  $capability = Get-WindowsCapability -Online -Name $capabilityName
+
+  if ($capability.State -ne "Installed") {
+    Add-WindowsCapability -Online -Name $capabilityName | Out-Null
+  }
+
+  Start-Service sshd
+  Set-Service -Name sshd -StartupType Automatic
+}
+
+function Get-LocalAdministratorsGroupName {
+  $sid = [Security.Principal.SecurityIdentifier]::new("S-1-5-32-544")
+  return $sid.Translate([Security.Principal.NTAccount]).Value.Split("\")[-1]
+}
+
+function Ensure-SupportUser {
+  Write-Step "Creating Ciru support account."
+  $password = ConvertTo-SecureString (New-SupportPassword) -AsPlainText -Force
+  $existing = Get-LocalUser -Name $SupportUser -ErrorAction SilentlyContinue
+
+  if ($existing) {
+    Set-LocalUser -Name $SupportUser -Password $password
+    Enable-LocalUser -Name $SupportUser
+  } else {
+    New-LocalUser -Name $SupportUser -Password $password -FullName "Ciru Support" -Description "Temporary account for Ciru remote support." | Out-Null
+  }
+
+  $adminGroup = Get-LocalAdministratorsGroupName
+  Add-LocalGroupMember -Group $adminGroup -Member $SupportUser -ErrorAction SilentlyContinue
+}
+
+function Upsert-SshdGlobalOption {
+  param(
+    [Parameter(Mandatory = $true)][string]$Path,
+    [Parameter(Mandatory = $true)][string]$Key,
+    [Parameter(Mandatory = $true)][string]$Value
+  )
+
+  $lines = @(Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue)
+  $matchIndex = -1
+  for ($i = 0; $i -lt $lines.Count; $i++) {
+    if ($lines[$i] -match "^\s*Match\s+") {
+      $matchIndex = $i
+      break
+    }
+  }
+
+  if ($matchIndex -ge 0) {
+    if ($matchIndex -eq 0) {
+      $before = @()
+    } else {
+      $before = @($lines[0..($matchIndex - 1)])
+    }
+    $after = @($lines[$matchIndex..($lines.Count - 1)])
+  } else {
+    $before = $lines
+    $after = @()
+  }
+
+  $found = $false
+  $before = @($before | ForEach-Object {
+    if ($_ -match "^\s*#?\s*$([regex]::Escape($Key))\s+") {
+      $found = $true
+      "$Key $Value"
+    } else {
+      $_
+    }
+  })
+
+  if (-not $found) {
+    $before += "$Key $Value"
+  }
+
+  @($before + $after) | Set-Content -LiteralPath $Path -Encoding ascii
+}
+
+function Configure-SshAccess {
+  if ($CiruSshPublicKey -like "*REPLACE_WITH_CIRU_PUBLIC_SSH_KEY*") {
+    throw "Ciru SSH public key has not been configured in start.ps1."
+  }
+
+  Write-Step "Installing Ciru SSH key."
+  $sshProgramData = Join-Path $env:ProgramData "ssh"
+  New-Item -ItemType Directory -Path $sshProgramData -Force | Out-Null
+
+  $adminKeysPath = Join-Path $sshProgramData "administrators_authorized_keys"
+  $existingKeys = @()
+  if (Test-Path -LiteralPath $adminKeysPath) {
+    $existingKeys = @(Get-Content -LiteralPath $adminKeysPath)
+  }
+
+  if ($existingKeys -notcontains $CiruSshPublicKey) {
+    $existingKeys += $CiruSshPublicKey
+    $existingKeys | Set-Content -LiteralPath $adminKeysPath -Encoding ascii
+  }
+
+  & icacls.exe $adminKeysPath /inheritance:r /grant "*S-1-5-18:F" /grant "*S-1-5-32-544:F" | Out-Null
+
+  $sshdConfig = Join-Path $sshProgramData "sshd_config"
+  if (-not (Test-Path -LiteralPath $sshdConfig)) {
+    New-Item -ItemType File -Path $sshdConfig -Force | Out-Null
+  }
+
+  Upsert-SshdGlobalOption -Path $sshdConfig -Key "PubkeyAuthentication" -Value "yes"
+  Upsert-SshdGlobalOption -Path $sshdConfig -Key "PasswordAuthentication" -Value "no"
+  Restart-Service sshd
+}
+
+function Ensure-SshFirewallRule {
+  Write-Step "Restricting SSH firewall access to Tailscale."
+  $ruleName = "CiruSupport-OpenSSH-Tailscale"
+  $existing = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
+
+  if (-not $existing) {
+    New-NetFirewallRule `
+      -Name $ruleName `
+      -DisplayName "Ciru Support OpenSSH (Tailscale only)" `
+      -Direction Inbound `
+      -Enabled True `
+      -Protocol TCP `
+      -LocalPort 22 `
+      -Action Allow `
+      -RemoteAddress "100.64.0.0/10" `
+      -Profile Any | Out-Null
+  } else {
+    Set-NetFirewallRule -Name $ruleName -Enabled True -Direction Inbound -Action Allow -Profile Any
+    Set-NetFirewallPortFilter -AssociatedNetFirewallRule $existing -Protocol TCP -LocalPort 22
+    Set-NetFirewallAddressFilter -AssociatedNetFirewallRule $existing -RemoteAddress "100.64.0.0/10"
+  }
+}
+
+function Write-CleanupScript {
+  $publicKeyLiteral = $CiruSshPublicKey.Replace("'", "''")
+  $cleanup = @"
+`$ErrorActionPreference = "Continue"
+`$supportUser = "$SupportUser"
+`$supportRoot = "$SupportRoot"
+`$publicKey = '$publicKeyLiteral'
+`$adminKeysPath = Join-Path `$env:ProgramData "ssh\administrators_authorized_keys"
+
+if (Test-Path -LiteralPath `$adminKeysPath) {
+  `$keys = @(Get-Content -LiteralPath `$adminKeysPath | Where-Object { `$_ -ne `$publicKey })
+  `$keys | Set-Content -LiteralPath `$adminKeysPath -Encoding ascii
+}
+
+Remove-LocalUser -Name `$supportUser -ErrorAction SilentlyContinue
+Remove-NetFirewallRule -Name "CiruSupport-OpenSSH-Tailscale" -ErrorAction SilentlyContinue
+
+`$tailscale = Get-Command "tailscale.exe" -ErrorAction SilentlyContinue
+if (`$tailscale) {
+  & `$tailscale.Source logout
+}
+
+Restart-Service sshd -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath `$supportRoot -Recurse -Force -ErrorAction SilentlyContinue
+Write-Host "Ciru support cleanup is complete."
+"@
+
+  $cleanup | Set-Content -LiteralPath $CleanupPath -Encoding ascii
+}
+
+function Get-TailscaleIpv4 {
+  param([Parameter(Mandatory = $true)][string]$TailscalePath)
+
+  try {
+    $ips = @(& $TailscalePath ip -4)
+    return ($ips | Where-Object { $_ -like "100.*" } | Select-Object -First 1)
+  } catch {
+    return $null
+  }
+}
+
+if (-not (Test-Administrator)) {
+  Write-Host "Please right-click the Windows Start button, choose Terminal (Admin), and run the Ciru command again."
+  exit 1
+}
+
+New-Item -ItemType Directory -Path $SupportRoot -Force | Out-Null
+Start-Transcript -Path $LogPath -Append | Out-Null
+
+try {
+  Write-Step "Starting Ciru remote support setup."
+  $tailscalePath = Install-TailscaleIfMissing
+  $authKey = Get-CiruAuthKey
+  Connect-Tailscale -TailscalePath $tailscalePath -AuthKey $authKey
+  Install-OpenSshServer
+  Ensure-SupportUser
+  Configure-SshAccess
+  Ensure-SshFirewallRule
+  Write-CleanupScript
+
+  $tailscaleIp = Get-TailscaleIpv4 -TailscalePath $tailscalePath
+  Write-Host ""
+  Write-Host "Ciru support is connected. Please keep this window open until Ciru confirms the repair is complete."
+  Write-Host ""
+  Write-Host "Computer name: $env:COMPUTERNAME"
+  if ($tailscaleIp) {
+    Write-Host "Tailscale IP: $tailscaleIp"
+  }
+  Write-Host "Cleanup script: $CleanupPath"
+} catch {
+  Write-Host ""
+  Write-Host "Ciru support setup could not finish."
+  Write-Host $_.Exception.Message
+  Write-Host "Log file: $LogPath"
+  exit 1
+} finally {
+  Stop-Transcript | Out-Null
+}
+

@@ -1,0 +1,6 @@
+<svg width="96" height="96" viewBox="0 0 96 96" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Ciru">
+  <rect width="96" height="96" rx="20" fill="#15202B"/>
+  <path d="M67 28.5C62.1 24.4 55.8 22 48.9 22C33.5 22 21 34.5 21 49.9C21 65.3 33.5 77.8 48.9 77.8C56.4 77.8 63.2 74.9 68.2 70.1" stroke="#F8FAFC" stroke-width="9" stroke-linecap="round"/>
+  <path d="M48 47.5L72 47.5" stroke="#14B8A6" stroke-width="9" stroke-linecap="round"/>
+  <path d="M61.5 34L75 47.5L61.5 61" stroke="#14B8A6" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
