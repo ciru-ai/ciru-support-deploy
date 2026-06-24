@@ -1,6 +1,25 @@
 const DEFAULT_TAG = "tag:ciru-client";
 const DEFAULT_EXPIRY_SECONDS = 1200;
 
+function normalizeAccessCode(value) {
+  return String(value || "")
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9-]/g, "");
+}
+
+function parseAccessCodes(value) {
+  return String(value || "")
+    .split(/[\s,]+/)
+    .map(normalizeAccessCode)
+    .filter(Boolean);
+}
+
+function hasValidAccessCode(providedCode, configuredCodes) {
+  const normalizedCode = normalizeAccessCode(providedCode);
+  return Boolean(normalizedCode) && configuredCodes.includes(normalizedCode);
+}
+
 function sendJson(response, status, body) {
   response.statusCode = status;
   response.setHeader("content-type", "application/json; charset=utf-8");
@@ -35,6 +54,18 @@ export default async function handler(request, response) {
     return;
   }
 
+  const payload = await readBody(request);
+  const accessCodes = parseAccessCodes(process.env.SUPPORT_ACCESS_CODES || process.env.CIRU_SUPPORT_ACCESS_CODES);
+  if (!accessCodes.length) {
+    sendJson(response, 503, { error: "Support access codes are not configured." });
+    return;
+  }
+
+  if (!hasValidAccessCode(payload.accessCode, accessCodes)) {
+    sendJson(response, 403, { error: "Invalid or expired support access code." });
+    return;
+  }
+
   const clientId = process.env.TAILSCALE_OAUTH_CLIENT_ID;
   const clientSecret = process.env.TAILSCALE_OAUTH_CLIENT_SECRET;
   const tailnet = process.env.TAILSCALE_TAILNET || "-";
@@ -46,9 +77,10 @@ export default async function handler(request, response) {
     return;
   }
 
-  const payload = await readBody(request);
-  const descriptionHost = String(payload.computerName || "windows-client").slice(0, 48);
-  const description = `Ciru support ${descriptionHost} ${new Date().toISOString()}`;
+  const descriptionHost = String(payload.computerName || `${payload.os || "unknown"}-client`)
+    .replace(/[^a-zA-Z0-9 ._-]/g, "-")
+    .slice(0, 48);
+  const description = `Ciru support ${descriptionHost} ${Date.now()}`;
 
   const tokenBody = new URLSearchParams({
     client_id: clientId,

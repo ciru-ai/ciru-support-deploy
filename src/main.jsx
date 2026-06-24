@@ -4,7 +4,62 @@ import Cubes from './components/Cubes.jsx';
 import BlinkingSquares from './components/blinking-squares';
 import './styles.css';
 
-const supportCommand = 'powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://support.ciru.ai/start.ps1 | iex"';
+const platforms = {
+  windows: {
+    label: 'Windows',
+    command: (code) => `$env:CIRU_SUPPORT_CODE='${code || 'ACCESS-CODE'}'; irm https://support.ciru.ai/start.ps1 | iex`,
+    steps: [
+      'Enter the access code from Ciru.',
+      'Click Copy Command.',
+      'Right-click the Windows Start button and choose Terminal (Admin).',
+      'Paste the command and press Enter.'
+    ],
+    note: 'Keep the window open until Ciru confirms support is connected.'
+  },
+  macos: {
+    label: 'macOS',
+    command: (code) => `curl -fsSL https://support.ciru.ai/start-macos.sh | sudo bash -s -- '${code || 'ACCESS-CODE'}'`,
+    steps: [
+      'Enter the access code from Ciru.',
+      'Click Copy Command.',
+      'Open Terminal from Applications.',
+      'Paste the command and press Return.'
+    ],
+    note: 'Enter the Mac password if prompted and keep Terminal open until Ciru confirms support is connected.'
+  },
+  linux: {
+    label: 'Linux',
+    command: (code) => `curl -fsSL https://support.ciru.ai/start-linux.sh | sudo bash -s -- '${code || 'ACCESS-CODE'}'`,
+    steps: [
+      'Enter the access code from Ciru.',
+      'Click Copy Command.',
+      'Open a terminal.',
+      'Paste the command and press Enter.'
+    ],
+    note: 'Enter the sudo password if prompted and keep the terminal open until Ciru confirms support is connected.'
+  }
+};
+
+function detectPlatform() {
+  const userAgentDataPlatform = navigator.userAgentData?.platform || '';
+  const platform = userAgentDataPlatform || navigator.platform || '';
+  const userAgent = navigator.userAgent || '';
+  const value = `${platform} ${userAgent}`.toLowerCase();
+
+  if (value.includes('mac')) {
+    return 'macos';
+  }
+
+  if (value.includes('linux') || value.includes('x11')) {
+    return 'linux';
+  }
+
+  return 'windows';
+}
+
+function normalizeAccessCode(value) {
+  return value.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 32);
+}
 
 async function copyText(text) {
   const textArea = document.createElement('textarea');
@@ -31,12 +86,31 @@ async function copyText(text) {
 }
 
 function App() {
+  const [platformKey, setPlatformKey] = useState(detectPlatform);
+  const [accessCode, setAccessCode] = useState('');
   const [copyLabel, setCopyLabel] = useState('Copy Command');
+  const platform = platforms[platformKey];
+  const command = platform.command(accessCode);
+  const canCopy = Boolean(accessCode);
 
   async function handleCopy() {
-    const copied = await copyText(supportCommand);
+    if (!canCopy) {
+      return;
+    }
+
+    const copied = await copyText(command);
     setCopyLabel(copied ? 'Copied' : 'Copy failed');
     window.setTimeout(() => setCopyLabel('Copy Command'), 2200);
+  }
+
+  function handleAccessCodeChange(event) {
+    setAccessCode(normalizeAccessCode(event.target.value));
+    setCopyLabel('Copy Command');
+  }
+
+  function handlePlatformChange(nextPlatform) {
+    setPlatformKey(nextPlatform);
+    setCopyLabel('Copy Command');
   }
 
   return (
@@ -69,18 +143,45 @@ function App() {
 
           <div className="support-copy">
             <h1 id="page-title">Ciru Remote Support</h1>
+            <div className="platform-tabs" aria-label="Operating system">
+              {Object.entries(platforms).map(([key, option]) => (
+                <button
+                  type="button"
+                  className={key === platformKey ? 'active' : ''}
+                  aria-pressed={key === platformKey}
+                  key={key}
+                  onClick={() => handlePlatformChange(key)}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+
+            <label className="access-code-field">
+              <span>Access Code</span>
+              <input
+                type="text"
+                value={accessCode}
+                onChange={handleAccessCodeChange}
+                autoComplete="one-time-code"
+                autoCapitalize="characters"
+                spellCheck="false"
+                placeholder="Enter code"
+              />
+            </label>
+
             <ol>
-              <li>Click Copy Command.</li>
-              <li>Right-click the Windows Start button and choose Terminal (Admin).</li>
-              <li>Paste the command and press Enter.</li>
+              {platform.steps.map((step) => (
+                <li key={step}>{step}</li>
+              ))}
             </ol>
 
             <div className="copy-row">
-              <code>{supportCommand}</code>
-              <button type="button" onClick={handleCopy}>{copyLabel}</button>
+              <code>{command}</code>
+              <button type="button" onClick={handleCopy} disabled={!canCopy}>{copyLabel}</button>
             </div>
 
-            <p className="note">Keep the window open until Ciru confirms support is connected.</p>
+            <p className="note">{platform.note}</p>
           </div>
 
           <div className="support-visual" aria-hidden="true">

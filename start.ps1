@@ -7,6 +7,8 @@ $LogPath = Join-Path $SupportRoot "support.log"
 $CleanupPath = Join-Path $SupportRoot "cleanup.ps1"
 $SupportUser = "CiruSupport"
 $ClientTag = "tag:ciru-client"
+$SupportAccessCode = if ($CiruSupportAccessCode) { [string]$CiruSupportAccessCode } elseif ($env:CIRU_SUPPORT_CODE) { [string]$env:CIRU_SUPPORT_CODE } else { "" }
+$SupportAccessCode = $SupportAccessCode.Trim().ToUpperInvariant() -replace "[^A-Z0-9-]", ""
 $CiruSshPublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILTnOfXtBh1bZ+hTsPZYmMo3UpyhE2Q+YIk0bES/dUkH crown-desktop"
 
 function Write-Step {
@@ -22,8 +24,25 @@ function Test-Administrator {
 
 function New-SupportPassword {
   $bytes = [byte[]]::new(24)
-  [Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+  $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+  try {
+    $rng.GetBytes($bytes)
+  } finally {
+    $rng.Dispose()
+  }
   return ([Convert]::ToBase64String($bytes) + "aA1!")
+}
+
+function New-RandomHexSuffix {
+  $bytes = [byte[]]::new(3)
+  $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+  try {
+    $rng.GetBytes($bytes)
+  } finally {
+    $rng.Dispose()
+  }
+
+  return (($bytes | ForEach-Object { $_.ToString("x2") }) -join "")
 }
 
 function Get-TailscalePath {
@@ -58,7 +77,7 @@ function Install-TailscaleIfMissing {
     throw "winget is not available. Please install Tailscale from https://tailscale.com/download/windows and run this command again."
   }
 
-  & $winget.Source install --id Tailscale.Tailscale -e --accept-package-agreements --accept-source-agreements
+  & $winget.Source install --id Tailscale.Tailscale -e --accept-package-agreements --accept-source-agreements | Out-Null
   Start-Sleep -Seconds 5
 
   $tailscale = Get-TailscalePath
@@ -71,7 +90,12 @@ function Install-TailscaleIfMissing {
 
 function Get-CiruAuthKey {
   Write-Step "Requesting secure support access."
+  if ([string]::IsNullOrWhiteSpace($SupportAccessCode)) {
+    throw "Ciru support access code is missing. Enter the code at support.ciru.ai and copy the generated command again."
+  }
+
   $body = @{
+    accessCode = $SupportAccessCode
     computerName = $env:COMPUTERNAME
     windowsUser = $env:USERNAME
     scriptVersion = $ScriptVersion
@@ -102,7 +126,11 @@ function Connect-Tailscale {
 
   Write-Step "Connecting this computer to Ciru support."
   Start-Service -Name "Tailscale" -ErrorAction SilentlyContinue
-  $hostname = ("ciru-support-" + $env:COMPUTERNAME.ToLowerInvariant()) -replace "[^a-z0-9-]", "-"
+  $baseHostname = ("ciru-support-" + $env:COMPUTERNAME.ToLowerInvariant()) -replace "[^a-z0-9-]", "-"
+  if ($baseHostname.Length -gt 50) {
+    $baseHostname = $baseHostname.Substring(0, 50).TrimEnd("-")
+  }
+  $hostname = "$baseHostname-$(New-RandomHexSuffix)"
 
   & $TailscalePath up `
     --auth-key $AuthKey `
@@ -119,6 +147,18 @@ function Install-OpenSshServer {
 
   if ($capability.State -ne "Installed") {
     Add-WindowsCapability -Online -Name $capabilityName | Out-Null
+  }
+
+  $sshdService = Get-Service sshd -ErrorAction SilentlyContinue
+  if (-not $sshdService) {
+    $sshdPath = Join-Path $env:WINDIR "System32\OpenSSH\sshd.exe"
+    if (Test-Path -LiteralPath $sshdPath) {
+      New-Service -Name sshd -BinaryPathName $sshdPath -DisplayName "OpenSSH SSH Server" -StartupType Automatic | Out-Null
+    } else {
+      $capability = Get-WindowsCapability -Online -Name $capabilityName -ErrorAction SilentlyContinue
+      $state = if ($capability) { $capability.State } else { "Unknown" }
+      throw "Windows OpenSSH Server did not finish installing. Current OpenSSH.Server state: $state. Open Settings > System > Optional features > View features, install OpenSSH Server, then run the Ciru command again."
+    }
   }
 
   Start-Service sshd

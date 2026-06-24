@@ -8,5 +8,13 @@
   Content-Type: text/plain; charset=utf-8
   Cache-Control: no-store
 
+/start-macos.sh
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: no-store
+
+/start-linux.sh
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: no-store
+
 /api/auth-key
   Cache-Control: no-store

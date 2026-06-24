@@ -1,6 +1,25 @@
 const DEFAULT_TAG = "tag:ciru-client";
 const DEFAULT_EXPIRY_SECONDS = 1200;
 
+function normalizeAccessCode(value) {
+  return String(value || "")
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9-]/g, "");
+}
+
+function parseAccessCodes(value) {
+  return String(value || "")
+    .split(/[\s,]+/)
+    .map(normalizeAccessCode)
+    .filter(Boolean);
+}
+
+function hasValidAccessCode(providedCode, configuredCodes) {
+  const normalizedCode = normalizeAccessCode(providedCode);
+  return Boolean(normalizedCode) && configuredCodes.includes(normalizedCode);
+}
+
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
@@ -20,6 +39,16 @@ async function readJson(request) {
 }
 
 export async function onRequestPost({ request, env }) {
+  const payload = await readJson(request);
+  const accessCodes = parseAccessCodes(env.SUPPORT_ACCESS_CODES || env.CIRU_SUPPORT_ACCESS_CODES);
+  if (!accessCodes.length) {
+    return jsonResponse({ error: "Support access codes are not configured." }, 503);
+  }
+
+  if (!hasValidAccessCode(payload.accessCode, accessCodes)) {
+    return jsonResponse({ error: "Invalid or expired support access code." }, 403);
+  }
+
   const clientId = env.TAILSCALE_OAUTH_CLIENT_ID;
   const clientSecret = env.TAILSCALE_OAUTH_CLIENT_SECRET;
   const tailnet = env.TAILSCALE_TAILNET || "-";
@@ -30,9 +59,10 @@ export async function onRequestPost({ request, env }) {
     return jsonResponse({ error: "Tailscale OAuth credentials are not configured." }, 503);
   }
 
-  const payload = await readJson(request);
-  const descriptionHost = String(payload.computerName || "windows-client").slice(0, 48);
-  const description = `Ciru support ${descriptionHost} ${new Date().toISOString()}`;
+  const descriptionHost = String(payload.computerName || `${payload.os || "unknown"}-client`)
+    .replace(/[^a-zA-Z0-9 ._-]/g, "-")
+    .slice(0, 48);
+  const description = `Ciru support ${descriptionHost} ${Date.now()}`;
 
   const tokenBody = new URLSearchParams({
     client_id: clientId,
