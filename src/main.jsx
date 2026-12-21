@@ -33,10 +33,10 @@ const platforms = {
     steps: [
       'Click Copy Command.',
       'Open Terminal and paste the command. Press Enter.',
-      'Enter your sudo password if asked. Read the prompt and type YES to allow support.',
+      'Enter your password if asked. Type YES only if you want Ciru to have ongoing access.',
       'Paste your Ciru code at the hidden prompt and press Enter.'
     ],
-    note: 'Share the IP and SSH fingerprint with Ciru. Keep Terminal open. Press Ctrl+C to end access at any time. Sessions last up to two hours.'
+    note: 'Share the IP and SSH fingerprint with Ciru. Access continues after you close Terminal or restart your computer.'
   }
 };
 
@@ -182,6 +182,9 @@ function App() {
             </div>
 
             <p className="note">{platform.note}</p>
+            {platformKey === 'linux' && (
+              <p className="remove-support">To disconnect and remove Ciru support, run <strong>sudo ciru-support remove</strong> in Terminal.</p>
+            )}
           </div>
 
           <div className="support-visual" aria-hidden="true">

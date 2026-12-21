@@ -15,7 +15,10 @@ echo 403
 END
 chmod 755 /tmp/fakes/python3
 assert_clean() {
-  if compgen -G '/var/lib/ciru-session.*' || id cirusupport 2>/dev/null; then exit 1; fi
+  if id cirusupport 2>/dev/null; then exit 1; fi
+  test ! -L /usr/local/bin/ciru-support
+  test ! -L /etc/systemd/system/ciru-support.service
+  test ! -L /etc/systemd/system/ciru-support-ssh.service
   test ! -d /var/lib/ciru-support
   test ! -e /etc/ssh/sshd_config.d/90-ciru-support.conf
   test ! -d /home/cirusupport
@@ -28,6 +31,8 @@ denied() {
 if bash /install.sh </dev/null >/tmp/result 2>&1; then exit 1; fi
 grep -qF 'An interactive terminal is required' /tmp/result
 denied $'NO\n' 'Cancelled'
+grep -qi 'reboot' /tmp/result
+grep -q 'sudo ciru-support remove' /tmp/result
 denied $'YES\n\n' 'Check the Ciru access code'
 test ! -e /tmp/network
 assert_clean
@@ -38,35 +43,87 @@ assert_clean
 sed '$d' /install.sh >/tmp/lib.sh
 cat >/tmp/interrupted.sh <<'SH'
 source /tmp/lib.sh
-work=$(mktemp -d /var/lib/ciru-session.XXXXXXXX)
-trap cleanup EXIT
+mkdir -m 700 "$work"
+trap rollback EXIT
 trap 'exit 130' HUP INT TERM
 useradd() { /usr/sbin/useradd "$@" && kill -TERM "$$"; }
-start_ssh 22222
+create_account
 SH
 rc=0
 bash /tmp/interrupted.sh >/tmp/result 2>&1 || rc=$?
 test "$rc" = 130 || { cat /tmp/result; exit 1; }
 assert_clean
+# Even a closed terminal during a failed installation must undo the install.
+rc=0
+bash -c 'source /tmp/lib.sh; mkdir -m 700 "$work"; trap rollback EXIT; exit 43' 2>/dev/full || rc=$?
+test "$rc" = 43 || { echo "rollback lost original exit code"; exit 1; }
+assert_clean
 # A dead SSH server and a running network client must not count as ready.
 cat >/tmp/readiness.sh <<'SH'
 source /tmp/lib.sh
-preflight() { :; }
-request_key() { :; }
-prepare_tools() { :; }
-python3() { echo 22222; }
-start_ssh() { ssh_pid=2147483647; fingerprint=fake; }
-connect() { ts_pid=$$; ip=100.64.1.1; }
-cleanup() { rm -rf "$work"; }
-main
+systemctl() { [[ "$3" != ciru-support-ssh.service ]]; }
+ts() { echo 100.64.1.1; }
+status
 SH
 if bash /tmp/readiness.sh >/tmp/result 2>&1; then exit 1; fi
-if grep -q 'Support is ready' /tmp/result; then exit 1; fi
-grep -q 'Support services did not start' /tmp/result
+grep -q 'not running or enabled' /tmp/result
+# Test the installed management command independently of the installer process.
+cat >/tmp/setup.sh <<'SH'
+source /tmp/lib.sh
+mkdir -m 700 "$work"
+create_account
+echo customer-data >"/home/$account/work"
+install_manager
+SH
+bash /tmp/setup.sh
+bash -n /usr/local/bin/ciru-support
+/usr/local/bin/ciru-support remove >/tmp/result 2>&1 || { cat /tmp/result; exit 1; }
+assert_clean
+grep -qx customer-data /home/ciru-support-files.*/cirusupport/work
+# Missing service files are not evidence that systemd stopped the loaded unit.
+bash /tmp/setup.sh
+touch /var/lib/ciru-support/ciru-support.service
+cat > /tmp/fakes/systemctl <<'SH'
+#!/bin/bash
+case "$1" in
+  show) if [[ -f /tmp/service-stopped ]]; then echo inactive; else echo active; fi ;;
+  is-active) [[ ! -f /tmp/service-stopped ]] ;;
+  *) exit 0 ;;
+esac
+SH
+chmod 755 /tmp/fakes/systemctl
+if /usr/local/bin/ciru-support remove >/tmp/result 2>&1; then echo 'incorrect success with active service'; exit 1; fi
+test -x /usr/local/bin/ciru-support
+touch /tmp/service-stopped
+/usr/local/bin/ciru-support remove >/tmp/result 2>&1
+assert_clean
+# If a service fails to stop, report the saved work and leave the command for a retry.
+mkdir -p /etc/systemd/system
+bash /tmp/setup.sh
+echo managed > /var/lib/ciru-support/ciru-support-ssh.service
+cp /var/lib/ciru-support/ciru-support-ssh.service /etc/systemd/system/
+cat > /tmp/fakes/systemctl <<'SH'
+#!/bin/bash
+if [[ "$1" == stop && ! -f /tmp/retry ]]; then exit 1; fi
+if [[ "$1" == show ]]; then echo inactive; fi
+SH
+if /usr/local/bin/ciru-support remove >/tmp/result 2>&1; then exit 1; fi
+grep -q '/home/ciru-support-files[.]' /tmp/result
+test -x /usr/local/bin/ciru-support
+touch /tmp/retry
+/usr/local/bin/ciru-support remove >/tmp/result 2>&1
+assert_clean
+test ! -e /etc/systemd/system/ciru-support-ssh.service
+# Pre-existing units must block the installer without being replaced.
+mkdir -p /etc/systemd/system
+echo original >/etc/systemd/system/ciru-support.service
+denied '' 'existing installation'
+grep -qx original /etc/systemd/system/ciru-support.service
+rm /etc/systemd/system/ciru-support.service
 useradd -m cirusupport
 touch /home/cirusupport/original
 denied '' 'earlier Ciru installation'
 test -e /home/cirusupport/original
 test "$(wc -l </tmp/network)" = 1
-echo 'Missing terminal, declined, missing code, invalid code, interrupted setup, dead service and account collision passed.'
+echo 'Missing terminal, declined, missing code, invalid code, interrupted setup, dead service, removal, file preservation, missing or failed services, unit and account collisions passed.'
 CASE
