@@ -13,7 +13,9 @@ const env = {
   TAILSCALE_TAILNET: '-'
 };
 const now = Date.now;
-const issue = () => execFileSync(process.execPath, ['scripts/issue-invite.mjs'], {env,encoding:'utf8'}).trim();
+const issue = (options = {}) => execFileSync(process.execPath, ['scripts/issue-invite.mjs'], {
+  env: {...env, ...options}, encoding:'utf8', stdio:'pipe'
+}).trim();
 let calls;
 test.beforeEach(t => {
   Object.assign(process.env, env);
@@ -38,7 +40,29 @@ async function pages(body) {
   assert.equal(res.headers.get('cache-control'),'no-store');
   return {status:res.status,data:await res.json()};
 }
+test('operator cannot request a malformed or out-of-range invite duration', () => {
+  for (const days of ['0', '31', '2.5', '7days']) {
+    assert.throws(() => issue({SUPPORT_INVITE_DAYS:days}), /SUPPORT_INVITE_DAYS/);
+  }
+});
+
 for (const exchange of [vercel,pages]) {
+  test(exchange.name+' accepts a 30-day invite through day 29 and rejects it at expiry', async t => {
+    const before = Math.floor(now() / 1000);
+    const accessCode = issue({SUPPORT_INVITE_DAYS:'30'});
+    const expiry = Number.parseInt(accessCode.slice(0,8),16);
+    assert.ok(expiry >= before + 2592000 && expiry <= Math.floor(now()/1000) + 2592000);
+    const payload = {os:'linux',supportMode:'ongoing',accessCode};
+    assert.equal((await exchange(payload)).status,200);
+    t.mock.method(Date, 'now', () => (expiry - 1) * 1000);
+    const result = await exchange(payload);
+    assert.equal(result.status,200);
+    assert.equal(result.data.expiresInSeconds,1200);
+    assert.equal(result.data.supportMode,'ongoing');
+    Date.now.mock.mockImplementation(() => expiry * 1000);
+    assert.equal((await exchange(payload)).status,403);
+    assert.equal(calls.length,4);
+  });
   test(exchange.name+' ongoing Linux enrollment creates a durable node with a single-use key', async () => {
     const result = await exchange({os:'linux', supportMode:'ongoing', accessCode:issue()});
     assert.equal(result.status,200);

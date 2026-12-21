@@ -4,7 +4,7 @@ The Vite site at https://support.ciru.ai serves installers from `public/`. Keep 
 
 ## Issue an invite
 
-On Ciru, from the deployment repository, run `npm run --silent support:code`. The helper uses the operator's SOPS identity to read `~/.config/ciru-support/invites.json` and prints a 30-minute code. Send the code privately to the intended customer when ready. Anyone with it can request new device keys until it expires. An invite is retryable. Each Tailscale auth key is single-use and has a separate lifetime (20 minutes by default). Neither expiration disconnects an active session.
+On Ciru, from the deployment repository, run `npm run --silent support:code`. The helper uses the operator's SOPS identity to read `~/.config/ciru-support/invites.json` and prints a 30-minute code by default. For a longer invitation, run `SUPPORT_INVITE_DAYS=30 npm run --silent support:code` with a value from 1 to 30 days. Each invitation keeps its original expiration time. Send the code privately to the intended customer when ready. Anyone with it can request new device keys until it expires. An invite is retryable. Each Tailscale auth key is single-use and has a separate lifetime (20 minutes by default). Neither expiration disconnects an active session.
 
 The signing secret is a 32-byte random value encoded as 64 hexadecimal characters. The encrypted JSON has one field named `secret`. The matching sensitive production variable is `SUPPORT_INVITE_SECRET`. Use a fresh secret and redeploy to invalidate the signed codes on the live domain. Check older deployment aliases and their access controls during rotation. Keep the signing secret, API credentials, support codes and returned keys out of source, tickets, logs and builds.
 
