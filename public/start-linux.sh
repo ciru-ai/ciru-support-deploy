@@ -138,7 +138,13 @@ CONFIG
     "$(command -v sshd)" -t -f "$work/sshd_config"
     timeout -k 5s 2h "$(command -v sshd)" -D -e -f "$work/sshd_config" </dev/null &
   else
-    fingerprint=$(dropbearkey -t ed25519 -f "$work/host" | awk '/^Fingerprint:/ {print $2}')
+    # Dropbear on Ubuntu 22.04 prints a legacy fingerprint. Match OpenSSH on all versions.
+    fingerprint=$(dropbearkey -t ed25519 -f "$work/host" | python3 -c '
+import base64, hashlib, sys
+blob = next(line.split()[1] for line in sys.stdin if line.startswith("ssh-ed25519 "))
+digest = hashlib.sha256(base64.b64decode(blob, validate=True)).digest()
+print("SHA256:" + base64.b64encode(digest).decode().rstrip("="))
+')
     install -d -m 700 -o "$account" -g "$account" "/home/$account/.ssh"
     printf '%s\n' "$technician" > "/home/$account/.ssh/authorized_keys"
     chown "$account:$account" "/home/$account/.ssh/authorized_keys"
