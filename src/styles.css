@@ -348,6 +348,9 @@ button:focus-visible {
 }
 
 .remove-support strong {
+  display: block;
+  width: fit-content;
+  margin-top: 3px;
   font-family: Consolas, "Cascadia Mono", monospace;
   color: #0f766e;
   user-select: all;

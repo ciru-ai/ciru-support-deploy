@@ -183,7 +183,7 @@ function App() {
 
             <p className="note">{platform.note}</p>
             {platformKey === 'linux' && (
-              <p className="remove-support">To disconnect and remove Ciru support, run <strong>sudo ciru-support remove</strong> in Terminal.</p>
+              <p className="remove-support">To disconnect and remove Ciru support, run this in Terminal.<strong>sudo ciru-support remove</strong></p>
             )}
           </div>
 
