@@ -39,7 +39,15 @@ async function pages(body) {
   return {status:res.status,data:await res.json()};
 }
 for (const exchange of [vercel,pages]) {
-  test(exchange.name+' accepts a freshly issued invite and requests only an ephemeral one-use key',async () => {
+  test(exchange.name+' ongoing Linux enrollment creates a durable node with a single-use key', async () => {
+    const result = await exchange({os:'linux', supportMode:'ongoing', accessCode:issue()});
+    assert.equal(result.status,200);
+    const body = JSON.parse(calls[1].options.body);
+    assert.deepEqual(body.capabilities.devices.create,{reusable:false,ephemeral:false,preauthorized:true,tags:['tag:ciru-client']});
+    assert.equal(body.expirySeconds,1200);
+    assert.equal(result.data.supportMode,'ongoing');
+  });
+  test(exchange.name+' leaves earlier Linux installers on the ephemeral one-use flow',async () => {
     const accessCode=issue();
     assert.notEqual(accessCode,issue());
     const result=await exchange({accessCode:accessCode.toLowerCase(),computerName:'my_ubuntu.example',os:'linux'});
