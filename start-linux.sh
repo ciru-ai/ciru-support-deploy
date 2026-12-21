@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_VERSION="0.1.0"
-SUPPORT_BASE_URL="https://support.ciru.ai"
+SUPPORT_BASE_URL="https://ciru-support-deploy.vercel.app"
 SUPPORT_ROOT="/var/lib/ciru-support"
 LOG_PATH="/var/log/ciru-support.log"
 CLEANUP_PATH="/usr/local/sbin/ciru-support-cleanup"

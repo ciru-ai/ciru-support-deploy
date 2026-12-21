@@ -1,7 +1,7 @@
 $ErrorActionPreference = "Stop"
 
 $ScriptVersion = "0.1.0"
-$SupportBaseUrl = "https://support.ciru.ai"
+$SupportBaseUrl = "https://ciru-support-deploy.vercel.app"
 $SupportRoot = Join-Path $env:ProgramData "CiruSupport"
 $LogPath = Join-Path $SupportRoot "support.log"
 $CleanupPath = Join-Path $SupportRoot "cleanup.ps1"
@@ -144,15 +144,62 @@ function Install-OpenSshServer {
   Write-Step "Configuring Windows OpenSSH Server."
   $capabilityName = "OpenSSH.Server~~~~0.0.1.0"
   $capability = Get-WindowsCapability -Online -Name $capabilityName
+  $state = if ($capability) { $capability.State } else { "Unknown" }
+  Write-Host "OpenSSH.Server current state: $state"
 
   if ($capability.State -ne "Installed") {
-    Add-WindowsCapability -Online -Name $capabilityName | Out-Null
+    Write-Host "Installing OpenSSH Server optional feature. Windows may take several minutes here."
+    Write-Host "This is a Windows Optional Features operation. The script will keep printing status while Windows works."
+    Write-Host "If it appears stuck, press Ctrl+C to stop and install OpenSSH Server manually from Settings."
+
+    $job = Start-Job -ScriptBlock {
+      param([string]$Name)
+      Add-WindowsCapability -Online -Name $Name
+    } -ArgumentList $capabilityName
+
+    $startedAt = Get-Date
+    while ($job.State -eq "Running") {
+      $elapsed = [int]((Get-Date) - $startedAt).TotalSeconds
+      $minutes = [math]::Floor($elapsed / 60)
+      $seconds = $elapsed % 60
+      Write-Host ("OpenSSH install still running... {0}m {1}s elapsed. Waiting on Windows Optional Features." -f $minutes, $seconds)
+
+      if ($elapsed -eq 120) {
+        Write-Host "This is longer than usual on a fast computer, but Windows may still be downloading or servicing the optional feature."
+      }
+
+      if ($elapsed -eq 300) {
+        Write-Host "This is probably stuck if there has been no Windows activity. You can press Ctrl+C, then install OpenSSH Server manually in Settings > System > Optional features."
+      }
+
+      Start-Sleep -Seconds 15
+    }
+
+    $installOutput = Receive-Job $job -ErrorAction SilentlyContinue
+    $jobError = $job.ChildJobs[0].JobStateInfo.Reason
+    $jobState = $job.State
+    Remove-Job $job -Force -ErrorAction SilentlyContinue
+
+    if ($jobState -ne "Completed") {
+      $detail = if ($jobError) { $jobError.Message } else { "Unknown Windows optional feature error." }
+      throw "Windows OpenSSH Server install failed. Details: $detail"
+    }
+
+    if ($installOutput) {
+      $installOutput | Format-List | Out-String | Write-Host
+    }
+
+    $capability = Get-WindowsCapability -Online -Name $capabilityName -ErrorAction SilentlyContinue
+    $state = if ($capability) { $capability.State } else { "Unknown" }
+    Write-Host "OpenSSH.Server state after install attempt: $state"
   }
 
   $sshdService = Get-Service sshd -ErrorAction SilentlyContinue
   if (-not $sshdService) {
+    Write-Host "OpenSSH service was not registered yet. Checking for sshd.exe."
     $sshdPath = Join-Path $env:WINDIR "System32\OpenSSH\sshd.exe"
     if (Test-Path -LiteralPath $sshdPath) {
+      Write-Host "Registering sshd service from $sshdPath."
       New-Service -Name sshd -BinaryPathName $sshdPath -DisplayName "OpenSSH SSH Server" -StartupType Automatic | Out-Null
     } else {
       $capability = Get-WindowsCapability -Online -Name $capabilityName -ErrorAction SilentlyContinue
@@ -161,8 +208,16 @@ function Install-OpenSshServer {
     }
   }
 
+  Write-Host "Starting sshd service."
   Start-Service sshd
+  $sshdService = Get-Service sshd -ErrorAction SilentlyContinue
+  if (-not $sshdService -or $sshdService.Status -ne "Running") {
+    $status = if ($sshdService) { $sshdService.Status } else { "Missing" }
+    throw "OpenSSH service did not start. Current sshd service status: $status."
+  }
+
   Set-Service -Name sshd -StartupType Automatic
+  Write-Host "OpenSSH service is running and set to start automatically."
 }
 
 function Get-LocalAdministratorsGroupName {
