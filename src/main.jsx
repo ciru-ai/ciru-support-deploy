@@ -29,14 +29,14 @@ const platforms = {
   },
   linux: {
     label: 'Linux',
-    command: (code) => `curl -fsSL https://support.ciru.ai/start-linux.sh | sudo bash -s -- '${code || 'ACCESS-CODE'}'`,
+    command: () => `python3 -c 'import urllib.request; print(urllib.request.urlopen("https://support.ciru.ai/start-linux.sh", timeout=30).read().decode())' | sudo bash`,
     steps: [
-      'Enter the access code from Ciru.',
       'Click Copy Command.',
-      'Open a terminal.',
-      'Paste the command and press Enter.'
+      'Open Terminal and paste the command. Press Enter.',
+      'Enter your sudo password if asked. Read the prompt and type YES to allow support.',
+      'Paste your Ciru code at the hidden prompt and press Enter.'
     ],
-    note: 'Enter the sudo password if prompted and keep the terminal open until Ciru confirms support is connected.'
+    note: 'Share the IP and SSH fingerprint with Ciru. Keep Terminal open. Press Ctrl+C to end access at any time. Sessions last up to two hours.'
   }
 };
 
@@ -58,7 +58,7 @@ function detectPlatform() {
 }
 
 function normalizeAccessCode(value) {
-  return value.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 32);
+  return value.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 64);
 }
 
 async function copyText(text) {
@@ -91,7 +91,7 @@ function App() {
   const [copyLabel, setCopyLabel] = useState('Copy Command');
   const platform = platforms[platformKey];
   const command = platform.command(accessCode);
-  const canCopy = Boolean(accessCode);
+  const canCopy = platformKey === 'linux' || Boolean(accessCode);
 
   async function handleCopy() {
     if (!canCopy) {
@@ -157,7 +157,7 @@ function App() {
               ))}
             </div>
 
-            <label className="access-code-field">
+            {platformKey !== 'linux' && <label className="access-code-field">
               <span>Access Code</span>
               <input
                 type="text"
@@ -168,7 +168,7 @@ function App() {
                 spellCheck="false"
                 placeholder="Enter code"
               />
-            </label>
+            </label>}
 
             <ol>
               {platform.steps.map((step) => (

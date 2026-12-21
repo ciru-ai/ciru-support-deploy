@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_VERSION="0.1.0"
-SUPPORT_BASE_URL="https://ciru-support-deploy.vercel.app"
+SUPPORT_BASE_URL="https://support.ciru.ai"
 SUPPORT_ROOT="/Library/Application Support/CiruSupport"
 LOG_PATH="/Library/Logs/CiruSupport.log"
 CLEANUP_PATH="/usr/local/sbin/ciru-support-cleanup"
@@ -10,7 +10,7 @@ SUPPORT_USER="cirusupport"
 CLIENT_TAG="tag:ciru-client"
 SUPPORT_ACCESS_CODE="${1:-${CIRU_SUPPORT_CODE:-}}"
 SUPPORT_ACCESS_CODE=$(printf '%s' "$SUPPORT_ACCESS_CODE" | tr '[:lower:]' '[:upper:]' | tr -cd 'A-Z0-9-')
-CIRU_SSH_PUBLIC_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILTnOfXtBh1bZ+hTsPZYmMo3UpyhE2Q+YIk0bES/dUkH crown-desktop"
+CIRU_SSH_PUBLIC_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII9yyCcmE/G9WHBf2z4IdtO6oenX6pBVvYczvE+YXCUk Ciru remote support"
 
 step() {
   printf '[Ciru] %s\n' "$1" >&2

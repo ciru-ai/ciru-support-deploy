@@ -7,7 +7,9 @@
     "dev": "vite --host 127.0.0.1",
     "build": "vite build",
     "preview": "vite preview --host 127.0.0.1",
-    "support:code": "node scripts/generate-support-code.mjs"
+    "support:code": "bash scripts/support-code.sh",
+    "test": "node --test tests/*.test.mjs",
+    "support:legacy-code": "node scripts/generate-support-code.mjs"
   },
   "dependencies": {
     "@react-three/fiber": "^9.6.1",

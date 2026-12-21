@@ -1,185 +1,232 @@
 #!/usr/bin/env bash
+# Ciru attended remote support. The client owns the terminal and can end access.
 set -euo pipefail
+umask 077
+readonly account=cirusupport
+readonly technician='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII9yyCcmE/G9WHBf2z4IdtO6oenX6pBVvYczvE+YXCUk Ciru remote support'
+readonly endpoint=https://support.ciru.ai/api/auth-key
+readonly version=1.106.6
 
-SCRIPT_VERSION="0.1.0"
-SUPPORT_BASE_URL="https://ciru-support-deploy.vercel.app"
-SUPPORT_ROOT="/var/lib/ciru-support"
-LOG_PATH="/var/log/ciru-support.log"
-CLEANUP_PATH="/usr/local/sbin/ciru-support-cleanup"
-SUPPORT_USER="cirusupport"
-CLIENT_TAG="tag:ciru-client"
-SUPPORT_ACCESS_CODE="${1:-${CIRU_SUPPORT_CODE:-}}"
-SUPPORT_ACCESS_CODE=$(printf '%s' "$SUPPORT_ACCESS_CODE" | tr '[:lower:]' '[:upper:]' | tr -cd 'A-Z0-9-')
-CIRU_SSH_PUBLIC_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILTnOfXtBh1bZ+hTsPZYmMo3UpyhE2Q+YIk0bES/dUkH crown-desktop"
+fail() { printf '[Ciru] %s\n' "$*" >&2; exit 1; }
+step() { printf '[Ciru] %s\n' "$*" >&2; }
 
-step() {
-  printf '[Ciru] %s\n' "$1" >&2
+preflight() {
+  (( EUID == 0 )) || fail 'Run this command with sudo.'
+  [[ -r /etc/os-release && ! -e /etc/NIXOS ]] || fail 'Please contact Ciru for a distribution-specific setup.'
+  . /etc/os-release
+  [[ ${ID:-} != nixos ]] || fail 'NixOS requires a declarative setup.'
+  case "$(uname -m)" in
+    x86_64) arch=amd64; digest=c5913f5e0ffe507759df6bdc318c6668b808dd798dd48ccdb085403c3b702eb7 ;;
+    aarch64|arm64) arch=arm64; digest=76acc25127c51ea02241030e996e986144d8b9e1097140bba84bd37853ed0c28 ;;
+    *) fail 'Contact Ciru for support on this processor.' ;;
+  esac
+  if id "$account" >/dev/null 2>&1 || getent group "$account" >/dev/null ||
+     [[ -e /home/$account || -L /home/$account || -e /usr/local/sbin/ciru-support-cleanup ]]; then
+    fail 'An existing account or earlier Ciru installation needs review. Nothing changed.'
+  fi
+  for cmd in python3 tar sha256sum useradd userdel timeout; do
+    command -v "$cmd" >/dev/null || fail "Please install $cmd first."
+  done
+  backend=openssh
+  if ! command -v sshd >/dev/null || ! command -v ssh-keygen >/dev/null; then
+    backend=dropbear
+    if ! command -v dropbear >/dev/null && ! command -v apt-get >/dev/null; then
+      fail 'Please install OpenSSH Server or Dropbear before continuing.'
+    fi
+  fi
+  if [[ "$backend" == dropbear ]] && ! command -v dropbear >/dev/null; then
+    step 'Ubuntu will install the dropbear-bin SSH tools and procps. These packages will remain after the session.'
+  fi
+  step 'Ciru requests a temporary, non-admin SSH account over a private Tailscale connection.'
+  step 'Keep this terminal open. Press Ctrl+C to stop access. The session ends after two hours.'
+  local answer
+  read -r -p 'Allow Ciru remote support? Type YES to continue: ' answer </dev/tty || fail 'An interactive terminal is required.'
+  [[ "$answer" == YES ]] || fail 'Cancelled. Nothing changed.'
 }
 
-need_root() {
-  if [ "$(id -u)" -ne 0 ]; then
-    echo "Please run the Ciru command with sudo from a terminal."
-    exit 1
+request_key() {
+  local code="${1:-}" status
+  if [[ -z "$code" ]]; then
+    read -rs -p 'Paste your Ciru access code and press Enter: ' code </dev/tty
+    echo
   fi
+  code=${code^^}
+  [[ "$code" =~ ^[A-Z0-9-]{1,64}$ ]] || fail 'Check the Ciru access code.'
+  step 'Checking the code with support.ciru.ai.'
+  status=$(printf '{"accessCode":"%s","os":"linux","scriptVersion":"0.2.0"}' "$code" |
+    python3 -c '
+import sys, urllib.request, urllib.error, json
+request = urllib.request.Request(sys.argv[1], data=sys.stdin.buffer.read(), headers={"Content-Type":"application/json"})
+try:
+    with urllib.request.urlopen(request, timeout=30) as r:
+        if r.geturl() != sys.argv[1]: sys.exit("Unexpected support endpoint.")
+        data=json.load(r)
+        key=data.get("authKey","")
+        if data.get("tag") != "tag:ciru-client" or not key.startswith("tskey-auth-"):
+            sys.exit("Unexpected support response.")
+        with open(sys.argv[2],"x") as f: f.write(key)
+        print(r.status)
+except urllib.error.HTTPError as e:
+    print(e.code)
+except Exception:
+    sys.exit("Could not reach Ciru support. Check the network and system clock.")
+' "$endpoint" "$work/key") || fail 'Could not validate support access.'
+  unset code
+  case "$status" in
+    200) ;;
+    403) fail 'Invalid or expired code. Ask Ciru for a new one.' ;;
+    429) fail 'Too many attempts. Wait a minute and try again.' ;;
+    *) fail "Support key service unavailable (HTTP $status). Contact Ciru." ;;
+  esac
 }
 
-check_supported_linux() {
-  if [ -e /etc/NIXOS ] || grep -qi '^ID=nixos$' /etc/os-release 2>/dev/null; then
-    echo "NixOS detected."
-    echo "This Linux support script does not modify NixOS because users, services, packages, and SSH settings should be declared in the NixOS configuration."
-    echo "Please contact Ciru for NixOS-specific support instructions."
-    exit 1
+prepare_tools() {
+  step 'Downloading and verifying the temporary Tailscale client.'
+  local archive="tailscale_${version}_${arch}"
+  python3 -c '
+import urllib.request, shutil, sys
+with urllib.request.urlopen(sys.argv[1], timeout=60) as r, open(sys.argv[2],"xb") as f:
+    shutil.copyfileobj(r, f)
+' "https://pkgs.tailscale.com/stable/$archive.tgz" "$work/ts.tgz"
+  printf '%s  %s\n' "$digest" "$work/ts.tgz" | sha256sum -c --status || fail 'Tailscale download failed verification.'
+  tar -xzf "$work/ts.tgz" -C "$work" --strip-components=1 "$archive/tailscale" "$archive/tailscaled"
+  if [[ "$backend" == dropbear ]] && ! command -v dropbear >/dev/null; then
+    DEBIAN_FRONTEND=noninteractive apt-get -q update </dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get -qy install --no-install-recommends dropbear-bin procps </dev/null
   fi
+  command -v pkill >/dev/null || fail 'Please install procps.'
 }
 
-install_tailscale_if_missing() {
-  if command -v tailscale >/dev/null 2>&1; then
-    return
-  fi
-
-  step "Installing Tailscale."
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL https://tailscale.com/install.sh | sh
-  elif command -v wget >/dev/null 2>&1; then
-    wget -qO- https://tailscale.com/install.sh | sh
+start_ssh() {
+  local port=$1
+  # A signal can arrive after useradd commits and before the shell sees success.
+  local cancelled=no
+  trap 'cancelled=yes' HUP INT TERM
+  if useradd -m -d "/home/$account" -U -s /bin/bash "$account"; then
+    created=yes
+    uid=$(id -u "$account")
   else
-    echo "curl or wget is required to install Tailscale. Install Tailscale, then run this command again."
-    exit 1
+    if id "$account" >/dev/null 2>&1 || [[ -e /home/$account ]] || getent group "$account" >/dev/null; then
+      created=unverified
+    fi
+    fail 'Could not create the temporary support account.'
   fi
-}
-
-install_openssh_server() {
-  step "Configuring OpenSSH Server."
-  if command -v apt-get >/dev/null 2>&1; then
-    DEBIAN_FRONTEND=noninteractive apt-get update
-    DEBIAN_FRONTEND=noninteractive apt-get install -y openssh-server
-  elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y openssh-server
-  elif command -v yum >/dev/null 2>&1; then
-    yum install -y openssh-server
-  elif command -v zypper >/dev/null 2>&1; then
-    zypper --non-interactive install openssh
-  elif ! command -v sshd >/dev/null 2>&1; then
-    echo "OpenSSH Server is not installed. Install it with your package manager, then run this command again."
-    exit 1
-  fi
-
-  systemctl enable --now sshd >/dev/null 2>&1 || systemctl enable --now ssh >/dev/null 2>&1 || true
-}
-
-get_auth_key() {
-  step "Requesting secure support access."
-  if [ -z "$SUPPORT_ACCESS_CODE" ]; then
-    echo "Ciru support access code is missing. Enter the code at support.ciru.ai and copy the generated command again."
-    exit 1
-  fi
-
-  local body response auth_key tag
-  body=$(printf '{"accessCode":"%s","computerName":"%s","os":"linux","linuxUser":"%s","scriptVersion":"%s"}' \
-    "$SUPPORT_ACCESS_CODE" \
-    "$(hostname | tr -cd '[:alnum:]._-')" \
-    "${SUDO_USER:-${USER:-unknown}}" \
-    "$SCRIPT_VERSION")
-
-  response=$(curl -fsS -X POST "$SUPPORT_BASE_URL/api/auth-key" \
-    -H "content-type: application/json" \
-    --data "$body")
-  auth_key=$(printf '%s' "$response" | sed -n 's/.*"authKey"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-  tag=$(printf '%s' "$response" | sed -n 's/.*"tag"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-
-  if [ -z "$auth_key" ]; then
-    echo "Ciru support access is not configured yet. Please contact Ciru and ask for a support invite link."
-    exit 1
-  fi
-
-  if [ -n "$tag" ]; then
-    CLIENT_TAG="$tag"
-  fi
-
-  printf '%s' "$auth_key"
-}
-
-connect_tailscale() {
-  local auth_key="$1"
-  step "Connecting this computer to Ciru support."
-  systemctl enable --now tailscaled >/dev/null 2>&1 || true
-  local base hostname
-  base=$(printf 'ciru-support-%s' "$(hostname)" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9-' '-' | cut -c1-50 | sed 's/-$//')
-  hostname="${base}-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
-  tailscale up --auth-key "$auth_key" --hostname "$hostname" --advertise-tags "$CLIENT_TAG" --accept-routes=false --accept-dns=false
-}
-
-ensure_support_user() {
-  step "Creating Ciru support account."
-  if ! id "$SUPPORT_USER" >/dev/null 2>&1; then
-    useradd --create-home --shell /bin/bash "$SUPPORT_USER"
-  fi
-
-  passwd -l "$SUPPORT_USER" >/dev/null 2>&1 || true
-  if getent group sudo >/dev/null 2>&1; then
-    usermod -aG sudo "$SUPPORT_USER"
-  elif getent group wheel >/dev/null 2>&1; then
-    usermod -aG wheel "$SUPPORT_USER"
-  fi
-}
-
-configure_ssh_access() {
-  step "Installing Ciru SSH key."
-  local home_dir ssh_dir auth_keys
-  home_dir=$(getent passwd "$SUPPORT_USER" | cut -d: -f6)
-  ssh_dir="$home_dir/.ssh"
-  auth_keys="$ssh_dir/authorized_keys"
-  install -d -m 700 -o "$SUPPORT_USER" -g "$SUPPORT_USER" "$ssh_dir"
-  touch "$auth_keys"
-  if ! grep -qxF "$CIRU_SSH_PUBLIC_KEY" "$auth_keys"; then
-    printf '%s\n' "$CIRU_SSH_PUBLIC_KEY" >> "$auth_keys"
-  fi
-  chown "$SUPPORT_USER:$SUPPORT_USER" "$auth_keys"
-  chmod 600 "$auth_keys"
-
-  mkdir -p /etc/ssh/sshd_config.d
-  cat >/etc/ssh/sshd_config.d/90-ciru-support.conf <<EOF
-PubkeyAuthentication yes
+  trap 'exit 130' HUP INT TERM
+  [[ "$cancelled" == no ]] || exit 130
+  if [[ "$backend" == openssh ]]; then
+    ssh-keygen -q -t ed25519 -N '' -f "$work/host"
+    fingerprint=$(ssh-keygen -lf "$work/host.pub" | cut -d' ' -f2)
+    # Use a separate, loopback-only instance. No changes to the system SSH service.
+    install -d -m 700 -o "$account" -g "$account" "/home/$account/.ssh"
+    printf '%s\n' "$technician" > "/home/$account/.ssh/ciru-session"
+    chown "$account:$account" "/home/$account/.ssh/ciru-session"
+    [[ -d /run/sshd ]] || install -d -m 755 /run/sshd
+    cat >"$work/sshd_config" <<CONFIG
+ListenAddress 127.0.0.1:$port
+PidFile $work/ssh.pid
+HostKey $work/host
+AllowUsers $account
+PermitRootLogin no
+UsePAM yes
+AuthenticationMethods publickey
+AuthorizedKeysFile .ssh/ciru-session
 PasswordAuthentication no
-EOF
-  systemctl reload sshd >/dev/null 2>&1 || systemctl reload ssh >/dev/null 2>&1 || true
+KbdInteractiveAuthentication no
+DisableForwarding yes
+Subsystem sftp internal-sftp
+CONFIG
+    "$(command -v sshd)" -t -f "$work/sshd_config"
+    timeout -k 5s 2h "$(command -v sshd)" -D -e -f "$work/sshd_config" </dev/null &
+  else
+    fingerprint=$(dropbearkey -t ed25519 -f "$work/host" | awk '/^Fingerprint:/ {print $2}')
+    install -d -m 700 -o "$account" -g "$account" "/home/$account/.ssh"
+    printf '%s\n' "$technician" > "/home/$account/.ssh/authorized_keys"
+    chown "$account:$account" "/home/$account/.ssh/authorized_keys"
+    timeout -k 5s 2h dropbear -FE -s -w -j -k -G "$account" -r "$work/host" \
+      -P "$work/ssh.pid" -p "127.0.0.1:$port" </dev/null &
+  fi
+  ssh_pid=$!
+  [[ "$fingerprint" == SHA256:* ]] || fail 'Unable to verify the temporary SSH host key.'
+  for _ in {1..50}; do
+    [[ -s "$work/ssh.pid" ]] && break
+    sleep 0.1
+  done
+  if [[ ! -s "$work/ssh.pid" ]] || ! kill -0 "$ssh_pid"; then
+    fail "The temporary SSH server failed to start."
+  fi
 }
 
-write_cleanup_script() {
-  cat >"$CLEANUP_PATH" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-userdel -r "$SUPPORT_USER" >/dev/null 2>&1 || true
-rm -f /etc/ssh/sshd_config.d/90-ciru-support.conf
-systemctl reload sshd >/dev/null 2>&1 || systemctl reload ssh >/dev/null 2>&1 || true
-tailscale logout >/dev/null 2>&1 || true
-rm -rf "$SUPPORT_ROOT"
-echo "Ciru support cleanup is complete."
-EOF
-  chmod 700 "$CLEANUP_PATH"
+ts() { "$work/tailscale" --socket="$work/ts.sock" "$@"; }
+
+connect() {
+  local port=$1
+  step 'Connecting a separate, temporary support session.'
+  timeout -k 5s 2h "$work/tailscaled" --tun=userspace-networking --state=mem: \
+    --statedir="$work/state" --socket="$work/ts.sock" </dev/null >"$work/daemon.log" 2>&1 &
+  ts_pid=$!
+  for _ in {1..100}; do
+    [[ -S "$work/ts.sock" ]] && break
+    sleep 0.1
+  done
+  [[ -S "$work/ts.sock" ]] || fail 'Temporary Tailscale client did not start.'
+  ts up --timeout=60s --auth-key="file:$work/key" --accept-routes=false --accept-dns=false \
+    --hostname="ciru-support-$(od -An -N5 -tx1 /dev/urandom | tr -d ' \n')" </dev/null
+  rm -f "$work/key"
+  ip=$(ts ip -4)
+  [[ "$ip" == 100.* ]] || fail 'No support network address.'
+  ts serve --bg --yes --tcp=22 "tcp://127.0.0.1:$port" </dev/null
+}
+
+cleanup() {
+  local result=$? failed=no
+  trap - EXIT
+  trap '' HUP INT TERM
+  set +e
+  # Close SSH while the private route can still carry the disconnect.
+  if [[ -n ${ssh_pid:-} ]]; then
+    kill "$ssh_pid" 2>/dev/null
+    wait "$ssh_pid" 2>/dev/null
+  fi
+  if [[ ${created:-} == yes ]]; then
+    if [[ -n ${uid:-} && $(id -u "$account") == "$uid" ]]; then
+      pkill -TERM -u "$uid" 2>/dev/null
+      sleep 1
+      pkill -KILL -u "$uid" 2>/dev/null
+      userdel -r "$account" || failed=yes
+    else
+      failed=yes
+    fi
+  fi
+  if [[ ${created:-} == unverified ]]; then failed=yes; fi
+  if [[ -n ${ts_pid:-} ]]; then
+    timeout 5 "$work/tailscale" --socket="$work/ts.sock" logout >/dev/null 2>&1
+    kill "$ts_pid" 2>/dev/null
+    wait "$ts_pid" 2>/dev/null
+  fi
+  rm -rf -- "$work" || failed=yes
+  [[ "$failed" == no ]] || fail 'Cleanup needs attention. Ask Ciru to check the temporary account.'
+  step 'Support stopped. Temporary session files removed.'
+  exit "$result"
 }
 
 main() {
-  need_root
-  mkdir -p "$SUPPORT_ROOT"
-  exec > >(tee -a "$LOG_PATH") 2>&1
-
-  step "Starting Ciru remote support setup."
-  check_supported_linux
-  install_tailscale_if_missing
-  auth_key=$(get_auth_key)
-  connect_tailscale "$auth_key"
-  install_openssh_server
-  ensure_support_user
-  configure_ssh_access
-  write_cleanup_script
-
-  echo
-  echo "Ciru support is connected. Please keep this terminal open until Ciru confirms the repair is complete."
-  echo
-  echo "Computer name: $(hostname)"
-  tailscale ip -4 2>/dev/null | sed -n '1s/^/Tailscale IP: /p' || true
-  echo "Cleanup script: $CLEANUP_PATH"
+  preflight
+  work=$(mktemp -d /var/lib/ciru-session.XXXXXXXX)
+  trap cleanup EXIT
+  trap 'exit 130' HUP INT TERM
+  request_key "${1:-}"
+  prepare_tools
+  local port
+  port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+  start_ssh "$port"
+  connect "$port"
+  if ! kill -0 "$ssh_pid" || ! kill -0 "$ts_pid"; then
+    fail 'Support services did not start.'
+  fi
+  step 'Support is ready. Share these two lines with your Ciru technician:'
+  printf 'Tailscale IP: %s\nSSH fingerprint: %s\n' "$ip" "$fingerprint"
+  step 'Keep this terminal open. Press Ctrl+C to disconnect now. Maximum session length is two hours.'
+  wait -n "$ts_pid" "$ssh_pid" || exit "$?"
 }
 
 main "$@"

@@ -1,0 +1,88 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { Readable } from 'node:stream';
+import { execFileSync } from 'node:child_process';
+import handler from '../api/auth-key.js';
+import { onRequestPost } from '../functions/api/auth-key.js';
+
+const env = {
+  SUPPORT_INVITE_SECRET: 'ab'.repeat(32),
+  SUPPORT_ACCESS_CODES: 'TEST-1234-Q4, TEST-4567-R5',
+  TAILSCALE_OAUTH_CLIENT_ID: 'test-id', TAILSCALE_OAUTH_CLIENT_SECRET: 'fake-secret',
+  TAILSCALE_AUTH_KEY_EXPIRY_SECONDS: '1200', TAILSCALE_CLIENT_TAG: 'tag:ciru-client',
+  TAILSCALE_TAILNET: '-'
+};
+const now = Date.now;
+const issue = () => execFileSync(process.execPath, ['scripts/issue-invite.mjs'], {env,encoding:'utf8'}).trim();
+let calls;
+test.beforeEach(t => {
+  Object.assign(process.env, env);
+  calls=[];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    calls.push({url, options});
+    if (url.endsWith('/oauth/token')) return Response.json({access_token:'fixture'});
+    return Response.json({key:'tskey-auth-example'});
+  });
+});
+async function vercel(body,parsed=false) {
+  const req=Object.assign(Readable.from([JSON.stringify(body)]), {method:'POST'});
+  if(parsed) req.body=body;
+  const headers={};
+  const res={setHeader(k,v){headers[k]=v}, end(v){this.data=JSON.parse(v)}};
+  await handler(req,res);
+  assert.equal(headers['cache-control'],'no-store');
+  return {status:res.statusCode,data:res.data};
+}
+async function pages(body) {
+  const res=await onRequestPost({request:new Request('https://test.invalid',{method:'POST',body:JSON.stringify(body)}),env});
+  assert.equal(res.headers.get('cache-control'),'no-store');
+  return {status:res.status,data:await res.json()};
+}
+for (const exchange of [vercel,pages]) {
+  test(exchange.name+' accepts a freshly issued invite and requests only an ephemeral one-use key',async () => {
+    const accessCode=issue();
+    assert.notEqual(accessCode,issue());
+    const result=await exchange({accessCode:accessCode.toLowerCase(),computerName:'my_ubuntu.example',os:'linux'});
+    assert.equal(result.status,200);
+    assert.equal(result.data.authKey,'tskey-auth-example');
+    assert.equal(result.data.expiresInSeconds,1200);
+    assert.equal(calls.length,2);
+    assert.equal(calls[0].options.body.get('scope'),'auth_keys');
+    assert.equal(calls[1].options.headers.authorization,'Bearer fixture');
+    const body=JSON.parse(calls[1].options.body);
+    assert.deepEqual(body.capabilities.devices.create,{reusable:false,ephemeral:true,preauthorized:true,tags:['tag:ciru-client']});
+    assert.equal(body.expirySeconds,1200);
+    assert.match(body.description,/^[a-zA-Z0-9 -]{1,50}$/);
+  });
+  test(exchange.name+' rejects tampered, expired, missing and malformed codes before OAuth',async t => {
+    const accessCode=issue();
+    for (const body of [null, {}, {accessCode:['TEST-1234-Q4']},{accessCode:accessCode.slice(0,-1)+(accessCode.endsWith('A')?'B':'A')}]) {
+      assert.equal((await exchange(body)).status,403);
+    }
+    t.mock.method(Date,'now',()=>now()+31*60*1000);
+    assert.equal((await exchange({accessCode})).status,403);
+    assert.equal(calls.length,0);
+  });
+  test(exchange.name+' continues to accept configured codes, even with an ephemeral invite secret',async () => {
+    assert.equal((await exchange({accessCode:'test-4567-r5'})).status,200);
+  });
+  test(exchange.name+' hides OAuth errors and handles provider outages',async () => {
+    for(const error of [()=>new Response('sensitive provider detail',{status:400}),()=>{throw Error('sensitive provider detail')}]) {
+      fetch.mock.mockImplementation(error);
+      const result=await exchange({accessCode:'TEST-1234-Q4'});
+      assert.equal(result.status,502);
+      assert.doesNotMatch(JSON.stringify(result.data),/sensitive/);
+    }
+  });
+}
+test('Vercel accepts already parsed bodies even if the input stream was consumed', async () => {
+  const req=Object.assign(Readable.from([]),{method:'POST',body:{accessCode:'TEST-1234-Q4'}});
+  const res={setHeader(){},end(){}};
+  await handler(req,res);
+  assert.equal(res.statusCode,200);
+});
+test('fail closed on missing config and inappropriate expiry',async () => {
+  process.env.TAILSCALE_AUTH_KEY_EXPIRY_SECONDS='-1';
+  assert.equal((await vercel({accessCode:'TEST-1234-Q4'})).status,503);
+  assert.equal(calls.length,0);
+});

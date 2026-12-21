@@ -1,7 +1,7 @@
 $ErrorActionPreference = "Stop"
 
 $ScriptVersion = "0.1.0-fix"
-$SupportBaseUrl = "https://ciru-support-deploy.vercel.app"
+$SupportBaseUrl = "https://support.ciru.ai"
 $ClientTag = "tag:ciru-client"
 
 function Write-Step {

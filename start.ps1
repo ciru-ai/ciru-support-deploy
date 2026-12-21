@@ -1,7 +1,7 @@
 $ErrorActionPreference = "Stop"
 
 $ScriptVersion = "0.1.0"
-$SupportBaseUrl = "https://ciru-support-deploy.vercel.app"
+$SupportBaseUrl = "https://support.ciru.ai"
 $SupportRoot = Join-Path $env:ProgramData "CiruSupport"
 $LogPath = Join-Path $SupportRoot "support.log"
 $CleanupPath = Join-Path $SupportRoot "cleanup.ps1"
@@ -9,7 +9,7 @@ $SupportUser = "CiruSupport"
 $ClientTag = "tag:ciru-client"
 $SupportAccessCode = if ($CiruSupportAccessCode) { [string]$CiruSupportAccessCode } elseif ($env:CIRU_SUPPORT_CODE) { [string]$env:CIRU_SUPPORT_CODE } else { "" }
 $SupportAccessCode = $SupportAccessCode.Trim().ToUpperInvariant() -replace "[^A-Z0-9-]", ""
-$CiruSshPublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILTnOfXtBh1bZ+hTsPZYmMo3UpyhE2Q+YIk0bES/dUkH crown-desktop"
+$CiruSshPublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII9yyCcmE/G9WHBf2z4IdtO6oenX6pBVvYczvE+YXCUk Ciru remote support"
 
 function Write-Step {
   param([Parameter(Mandatory = $true)][string]$Message)
