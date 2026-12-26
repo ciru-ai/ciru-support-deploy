@@ -33,7 +33,7 @@ const platforms = {
     steps: [
       'Click Copy Command.',
       'Open Terminal and paste the command. Press Enter.',
-      'Enter your password if asked. Type YES only if you want Ciru to have ongoing access.',
+      'Enter your password if asked. Type YES only if you want Ciru to have ongoing administrator access.',
       'Paste your Ciru code at the hidden prompt and press Enter.'
     ],
     note: 'Share the IP and SSH fingerprint with Ciru. Access continues after you close Terminal or restart your computer.'

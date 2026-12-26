@@ -13,7 +13,7 @@ Existing `SUPPORT_ACCESS_CODES` values are also accepted. They stay valid until 
 ## Ongoing Ubuntu access
 
 1. Ask the customer to select **Linux** at https://support.ciru.ai and copy the command into Terminal. Ubuntu needs systemd, Bash, Python 3, CA certificates, sudo, a writable home directory and outbound network access. Supported CPUs are x86-64 and ARM64. NixOS needs a separate declarative setup.
-2. They enter their Ubuntu password locally if prompted. Before accepting, they should understand that Ciru can reconnect without another prompt after Terminal closes and across reboots. If they agree, they type YES and paste the invite at the hidden prompt. They can close Terminal once setup finishes.
+2. They enter their Ubuntu password locally if prompted. Before accepting, they should understand that Ciru gets administrator access to the whole computer and can reconnect without another prompt after Terminal closes and across reboots. If they agree, they type YES and paste the invite at the hidden prompt. They can close Terminal once setup finishes.
 3. Have them send the displayed Tailscale IPv4 address and SHA256 host fingerprint over a trusted channel. Compare the fingerprint before accepting the SSH host key. On Arche, use the dedicated technician identity. Keep a dedicated known-hosts entry for this computer. A reboot should retain the IP and host fingerprint. Stop and confirm with the owner if either changes.
 
 ```bash
@@ -24,10 +24,20 @@ ssh -F /dev/null -o IdentitiesOnly=yes -o StrictHostKeyChecking=ask \
   -o UserKnownHostsFile="$known" -i "$HOME/.ssh/id_ed25519_ciru_support" "cirusupport@$ip"
 ```
 
-4. The account is non-admin. The customer performs any separately agreed privileged operations locally. Use `sudo ciru-support status` on their computer to check access and recover the IP and fingerprint.
-5. The customer can revoke access at any time by running `sudo ciru-support remove`. This closes active connections, stops and disables the support services, attempts to log out the support node, removes the account, and deletes Ciru's private service files and management command. The home folder is preserved under a root-only `/home/ciru-support-files.*` directory. Any tools installed with apt stay installed. If the network was offline, check for a stale device record in the tailnet. Do not delete an unrelated device.
+4. The account is an administrator. Run privileged commands with `sudo`, which does not ask for a password. Use `sudo ciru-support status` on their computer to check access and recover the IP and fingerprint.
+5. The customer can revoke access at any time by running `sudo ciru-support remove`. This closes active connections, stops and disables the support services, attempts to log out the support node, removes the administrator rule and the account, and deletes Ciru's private service files and management command. The home folder is preserved under a root-only `/home/ciru-support-files.*` directory. Any tools installed with apt stay installed. If the network was offline, check for a stale device record in the tailnet. Do not delete an unrelated device.
 
 ### How it works
+
+Administrator access comes from one rule in `/etc/sudoers.d/ciru`. The account has no password, so adding it to the `sudo` group would not be enough. The installer runs a `sudo` command as the support account and undoes the setup if that fails. Keep this access level unless JC asks to change it.
+
+Installations made from December 21 to 26, 2026 (installer 0.3.0) have no administrator rule. The owner can add it with one command.
+
+```bash
+echo 'cirusupport ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/ciru
+```
+
+The older `sudo ciru-support remove` still ends all access but leaves this inactive rule file behind.
 
 The Ubuntu installer requests `supportMode=ongoing` only after the customer accepts the notice. It requires confirmation of that mode in the response. Previous Linux installers retain their temporary behavior. Existing installations are never silently converted. A fresh installation refuses to repurpose an existing user, group, home, support command or service.
 
@@ -50,4 +60,4 @@ Use Node 22+ and a Vite production build, output `dist/`. Configure production o
 
 Keep clients isolated from each other and owner devices. Limit inbound support ports to approved technicians in the tailnet policy. Check the active firewall rate limit for `/api/auth-key` separately. The intended policy is 10 requests per IP per 60 seconds. The application does not enforce that limit.
 
-Run `npm ci`, `npm test`, `bash tests/ubuntu.sh` (rootless Podman with Ubuntu 24.04), then `npm run build`. Run the site in a browser, check the Linux copy and code prompts, and use a disposable Ubuntu system for a real issuance, host-key check, login, reboot, repeat login and removal test. Confirm an active session ends and reconnection fails. Never test on an unsuspecting customer machine.
+Run `npm ci`, `npm test`, `bash tests/ubuntu.sh` (rootless Podman with Ubuntu 24.04), then `npm run build`. Run the site in a browser, check the Linux copy and code prompts, and use a disposable Ubuntu system for a real issuance, host-key check, login, reboot, repeat login and removal test. Run `sudo -n id -un` over the support connection and expect `root`. Confirm an active session ends and reconnection fails. Never test on an unsuspecting customer machine.

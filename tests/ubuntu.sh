@@ -14,6 +14,9 @@ cat >/dev/null
 echo 403
 END
 chmod 755 /tmp/fakes/python3
+# The base image has no sudo. The real rule is exercised in a virtual machine.
+printf '#!/bin/bash\n[[ ! -e /tmp/sudo-broken ]]\n' >/tmp/fakes/sudo
+chmod 755 /tmp/fakes/sudo
 assert_clean() {
   if id cirusupport 2>/dev/null; then exit 1; fi
   test ! -L /usr/local/bin/ciru-support
@@ -22,6 +25,7 @@ assert_clean() {
   test ! -d /var/lib/ciru-support
   test ! -e /etc/ssh/sshd_config.d/90-ciru-support.conf
   test ! -d /home/cirusupport
+  test ! -e /etc/sudoers.d/ciru
 }
 denied() {
   local status=0
@@ -33,6 +37,7 @@ grep -qF 'An interactive terminal is required' /tmp/result
 denied $'NO\n' 'Cancelled'
 grep -qi 'reboot' /tmp/result
 grep -q 'sudo ciru-support remove' /tmp/result
+grep -q 'administrator access' /tmp/result
 denied $'YES\n\n' 'Check the Ciru access code'
 test ! -e /tmp/network
 assert_clean
@@ -72,14 +77,23 @@ cat >/tmp/setup.sh <<'SH'
 source /tmp/lib.sh
 mkdir -m 700 "$work"
 create_account
+grant_admin
 echo customer-data >"/home/$account/work"
 install_manager
 SH
 bash /tmp/setup.sh
 bash -n /usr/local/bin/ciru-support
+grep -qx 'cirusupport ALL=(ALL) NOPASSWD:ALL' /etc/sudoers.d/ciru
+test "$(stat -c '%a %U' /etc/sudoers.d/ciru)" = '440 root'
 /usr/local/bin/ciru-support remove >/tmp/result 2>&1 || { cat /tmp/result; exit 1; }
 assert_clean
 grep -qx customer-data /home/ciru-support-files.*/cirusupport/work
+# Setup must not finish when the administrator rule does not work.
+touch /tmp/sudo-broken
+if bash -c 'source /tmp/lib.sh; mkdir -m 700 "$work"; trap rollback EXIT; create_account; grant_admin' >/tmp/result 2>&1; then exit 1; fi
+grep -q 'Could not enable administrator access' /tmp/result
+rm /tmp/sudo-broken
+assert_clean
 # Missing service files are not evidence that systemd stopped the loaded unit.
 bash /tmp/setup.sh
 touch /var/lib/ciru-support/ciru-support.service
@@ -120,10 +134,15 @@ echo original >/etc/systemd/system/ciru-support.service
 denied '' 'existing installation'
 grep -qx original /etc/systemd/system/ciru-support.service
 rm /etc/systemd/system/ciru-support.service
+mkdir -p /etc/sudoers.d
+echo original >/etc/sudoers.d/ciru
+denied '' 'existing installation'
+grep -qx original /etc/sudoers.d/ciru
+rm /etc/sudoers.d/ciru
 useradd -m cirusupport
 touch /home/cirusupport/original
 denied '' 'earlier Ciru installation'
 test -e /home/cirusupport/original
 test "$(wc -l </tmp/network)" = 1
-echo 'Missing terminal, declined, missing code, invalid code, interrupted setup, dead service, removal, file preservation, missing or failed services, unit and account collisions passed.'
+echo 'Missing terminal, declined, missing code, invalid code, interrupted setup, administrator rule, dead service, removal, file preservation, missing or failed services, unit and account collisions passed.'
 CASE

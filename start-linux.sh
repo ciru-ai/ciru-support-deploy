@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Ciru ongoing Ubuntu support. Installation requires local consent. Run sudo ciru-support remove to revoke.
+# Ciru ongoing support with administrator access. Installation requires local consent. Run sudo ciru-support remove to revoke.
 set -euo pipefail
 umask 077
 readonly account=cirusupport
 readonly work=/var/lib/ciru-support
 readonly manager=/usr/local/bin/ciru-support
 readonly units=/etc/systemd/system
+readonly sudoers=/etc/sudoers.d/ciru
 readonly technician='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII9yyCcmE/G9WHBf2z4IdtO6oenX6pBVvYczvE+YXCUk Ciru remote support'
 readonly endpoint=https://support.ciru.ai/api/auth-key
 readonly version=1.106.6
@@ -27,12 +28,12 @@ preflight() {
      [[ -e /home/$account || -L /home/$account || -e /usr/local/sbin/ciru-support-cleanup ]]; then
     fail 'An existing account or earlier Ciru installation needs review. Nothing changed.'
   fi
-  for path in "$work" "$manager" "$units/ciru-support.service" "$units/ciru-support-ssh.service"; do
+  for path in "$work" "$manager" "$sudoers" "$units/ciru-support.service" "$units/ciru-support-ssh.service"; do
     if [[ -e "$path" || -L "$path" ]]; then
       fail "Found an existing installation at $path. Run sudo ciru-support status or contact Ciru. Nothing changed."
     fi
   done
-  for cmd in python3 tar sha256sum useradd userdel timeout cmp; do
+  for cmd in python3 tar sha256sum useradd userdel timeout cmp sudo runuser; do
     command -v "$cmd" >/dev/null || fail "Please install $cmd first."
   done
   backend=openssh
@@ -45,12 +46,13 @@ preflight() {
   if [[ "$backend" == dropbear ]] && ! command -v dropbear >/dev/null; then
     step 'Ubuntu will install the dropbear-bin SSH tools and procps. These packages will remain after removal.'
   fi
-  step 'Ciru requests ongoing, non-admin SSH access over a private Tailscale connection.'
+  step 'Ciru requests ongoing administrator access over a private Tailscale connection.'
+  step 'Ciru can install software, change settings and open any file on this computer.'
   step 'Ciru can connect without another prompt, even after you close Terminal or reboot.'
   step 'Two system services will run until you remove support. There is no automatic cutoff.'
   step 'To disconnect and remove access at any time, run: sudo ciru-support remove'
   local answer
-  read -r -p 'Allow ongoing Ciru remote support? Type YES to continue: ' answer </dev/tty || fail 'An interactive terminal is required.'
+  read -r -p 'Allow ongoing Ciru administrator support? Type YES to continue: ' answer </dev/tty || fail 'An interactive terminal is required.'
   [[ "$answer" == YES ]] || fail 'Cancelled. Nothing changed.'
 }
 
@@ -63,7 +65,7 @@ request_key() {
   code=${code^^}
   [[ "$code" =~ ^[A-Z0-9-]{1,64}$ ]] || fail 'Check the Ciru access code.'
   step 'Checking the code with support.ciru.ai.'
-  status=$(printf '{"accessCode":"%s","os":"linux","scriptVersion":"0.3.0","supportMode":"ongoing"}' "$code" |
+  status=$(printf '{"accessCode":"%s","os":"linux","scriptVersion":"0.4.0","supportMode":"ongoing"}' "$code" |
     python3 -c '
 import sys, urllib.request, urllib.error, json
 request = urllib.request.Request(sys.argv[1], data=sys.stdin.buffer.read(), headers={"Content-Type":"application/json"})
@@ -118,6 +120,13 @@ create_account() {
   fi
   trap 'exit 130' HUP INT TERM
   [[ "$cancelled" == no ]] || exit 130
+}
+
+grant_admin() {
+  # The account has no password, so sudo group membership alone would never let it in.
+  mkdir -p "${sudoers%/*}"
+  (set -C; umask 0337; printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$account" >"$sudoers")
+  runuser -u "$account" -- sudo -n true </dev/null || fail 'Could not enable administrator access.'
 }
 
 configure_ssh() {
@@ -228,7 +237,12 @@ status() {
   fi
   ip=$(ts ip -4)
   [[ "$ip" == 100.* ]] || fail 'No support network address.'
-  step 'Ongoing support is enabled. Share these two lines with your Ciru technician:'
+  if [[ -f "$sudoers" ]]; then
+    step 'Ongoing support is enabled with administrator access.'
+  else
+    step 'Ongoing support is enabled without administrator access.'
+  fi
+  step 'Share these two lines with your Ciru technician:'
   printf 'Tailscale IP: %s\nSSH fingerprint: %s\n' "$ip" "$(<"$work/fingerprint")"
 }
 
@@ -245,12 +259,16 @@ remove_support() {
     linked=yes
     systemctl stop ciru-support-ssh.service || failed=yes
   fi
+  rm -f -- "$sudoers" || failed=yes
   if [[ -s "$work/uid" ]]; then uid=$(<"$work/uid"); fi
   if id "$account" >/dev/null 2>&1; then
     if [[ "$uid" =~ ^[1-9][0-9]*$ && $(id -u "$account") == "$uid" &&
           $(getent passwd "$account" | cut -d: -f6) == "/home/$account" ]]; then
+      # Login sessions can hold root processes started with sudo. End those too.
+      loginctl terminate-user "$account" >/dev/null 2>&1 || true
       pkill -TERM -u "$uid" 2>/dev/null || true
       sleep 1
+      loginctl kill-user --signal=KILL "$account" >/dev/null 2>&1 || true
       pkill -KILL -u "$uid" 2>/dev/null || true
       if [[ -d /home/$account && ! -L /home/$account ]]; then
         if backup=$(mktemp -d /home/ciru-support-files.XXXXXXXX) &&
@@ -302,7 +320,7 @@ remove_support() {
 install_manager() {
   {
     printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail' 'umask 077'
-    declare -p account work manager units
+    declare -p account work manager units sudoers
     declare -f step fail ts owns_unit status remove_support
     cat <<'COMMAND'
 (( EUID == 0 )) || fail 'Please run sudo ciru-support status or sudo ciru-support remove.'
@@ -341,6 +359,7 @@ main() {
   fi
   prepare_tools
   create_account
+  grant_admin
   local port
   port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
   configure_ssh "$port"
